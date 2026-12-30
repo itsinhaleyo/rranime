@@ -617,6 +617,20 @@ cursor: pointer;
 .view-sequel-info strong { overflow: hidden; color: #fff; font-size: 0.88rem; line-height: 1.3; text-overflow: ellipsis; }
 .view-sequel-info span, .view-sequel-info small { color: var(--text-muted); font-size: 0.74rem; }
 .view-sequel-arrow { margin-left: auto; color: var(--accent); font-size: 0.8rem; }
+.view-credits-block { min-width: 0; overflow: hidden; background-color: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 1rem; padding: 1.5rem; }
+.view-credits-rail { display: grid; grid-auto-columns: minmax(150px, 1fr); grid-auto-flow: column; gap: 0.8rem; overflow-x: auto; padding: 0.85rem 0 0.5rem; scroll-snap-type: x mandatory; scrollbar-width: thin; scrollbar-color: var(--accent) var(--bg-card); }
+.view-credit-card { min-width: 0; scroll-snap-align: start; }
+.view-credit-image { position: relative; aspect-ratio: 3 / 4; overflow: hidden; display: grid; place-items: center; color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 0.65rem; }
+.view-credit-image > img { width: 100%; height: 100%; object-fit: cover; }
+.view-credit-name { position: absolute; inset: auto 0 0; padding: 1.7rem 0.65rem 0.65rem; color: #fff; font-size: 0.85rem; line-height: 1.3; background: linear-gradient(transparent, rgba(15, 17, 21, 0.96)); }
+.view-credit-details { display: flex; flex-direction: column; gap: 0.55rem; padding: 0.65rem 0.1rem 0; }
+.view-credit-role { color: var(--text-muted); font-size: 0.75rem; line-height: 1.35; }
+.view-credit-person { display: flex; align-items: center; gap: 0.5rem; min-width: 0; color: var(--text-main); font-size: 0.75rem; line-height: 1.25; }
+.view-credit-person img { width: 34px; height: 40px; flex: 0 0 34px; object-fit: cover; border-radius: 0.3rem; }
+.view-credit-person span { min-width: 0; }
+.view-credit-person small { display: block; margin-top: 0.15rem; color: var(--text-muted); font-size: 0.65rem; }
+.view-staff-rail { grid-auto-columns: minmax(140px, 180px); }
+.view-staff-card .view-credit-image { aspect-ratio: 3 / 4; }
 .spec-list-group { display: flex; flex-direction: column; gap: 0.85rem; }
 .spec-item { display: flex; justify-content: space-between; font-size: 0.85rem; border-bottom: 1px solid rgba(255, 255, 255, 0.03); padding-bottom: 0.6rem; }
 .spec-item:last-child { border-bottom: none; }

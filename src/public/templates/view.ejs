@@ -89,6 +89,54 @@
                 </div>
             </section>
             <% } %>
+            <% if (cast && cast.length) { %>
+                <section class="view-credits-block" aria-labelledby="cast-heading">
+                    <div class="sidebar-header">
+                        <h3 id="cast-heading"><i class="fas fa-users text-primary" aria-hidden="true"></i> Characters &amp; Voice Cast</h3>
+                        <span class="stab"><%= cast.length %> characters</span>
+                    </div>
+                    <div class="view-credits-rail">
+                        <% cast.forEach((member) => { %>
+                            <article class="view-credit-card">
+                                <div class="view-credit-image">
+                                    <% if (member.image) { %><img src="<%= member.image %>" alt="<%= member.name %>" loading="lazy"><% } else { %><i class="fas fa-user" aria-hidden="true"></i><% } %>
+                                    <span class="view-credit-name"><%= member.name %></span>
+                                </div>
+                                <div class="view-credit-details">
+                                    <span class="view-credit-role"><%= member.role %></span>
+                                    <% if (member.voiceActors && member.voiceActors.length) { %>
+                                        <% member.voiceActors.forEach((actor) => { %>
+                                            <div class="view-credit-person">
+                                                <% if (actor.image) { %><img src="<%= actor.image %>" alt="" loading="lazy"><% } %>
+                                                <span><%= actor.name %><small>Japanese voice</small></span>
+                                            </div>
+                                        <% }); %>
+                                    <% } %>
+                                </div>
+                            </article>
+                        <% }); %>
+                    </div>
+                </section>
+            <% } %>
+            <% if (staff && staff.length) { %>
+                <section class="view-credits-block" aria-labelledby="staff-heading">
+                    <div class="sidebar-header">
+                        <h3 id="staff-heading"><i class="fas fa-clapperboard text-primary" aria-hidden="true"></i> Staff</h3>
+                        <span class="stab"><%= staff.length %> credits</span>
+                    </div>
+                    <div class="view-credits-rail view-staff-rail">
+                        <% staff.forEach((member) => { %>
+                            <article class="view-credit-card view-staff-card">
+                                <div class="view-credit-image">
+                                    <% if (member.image) { %><img src="<%= member.image %>" alt="<%= member.name %>" loading="lazy"><% } else { %><i class="fas fa-user" aria-hidden="true"></i><% } %>
+                                    <span class="view-credit-name"><%= member.name %></span>
+                                </div>
+                                <div class="view-credit-details"><span class="view-credit-role"><%= member.role %></span></div>
+                            </article>
+                        <% }); %>
+                    </div>
+                </section>
+            <% } %>
             <% if (prequels && prequels.length) { %>
                 <section class="view-sequels-block">
                     <div class="sidebar-header">

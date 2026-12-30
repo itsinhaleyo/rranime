@@ -330,7 +330,10 @@ rranime.get('/', checkAuthenticated, async (req, res) => {
             ORDER BY w.watched_at DESC
             LIMIT 6
         `, [String(req.user.id)]);
-        await ensureUserXpReady();
+        // Build XP totals in the background so the home page can render immediately.
+        ensureUserXpReady().catch(error => {
+            console.error('Could not warm up user XP data:', error.message);
+        });
         const [recentComments] = await db.execute(`
             SELECT c.comment_id, c.parent_comment_id, c.body, c.created_at,
                    c.anime_id, c.episode_number, a.title AS anime_title, a.english_title, a.japanese_title,
@@ -346,11 +349,7 @@ rranime.get('/', checkAuthenticated, async (req, res) => {
         recentComments.forEach(comment => {
             comment.activityRank = getActivityRank(comment.user_id, comment.xp);
         });
-        try {
-            await refreshAiringSchedule('sub');
-        } catch (scheduleRefreshError) {
-            console.warn('Could not refresh home estimated schedule; using saved entries:', scheduleRefreshError.message);
-        }
+        // The home page uses the last saved schedule; the cron refreshes it separately.
         const scheduleToday = new Date();
         const scheduleStart = new Date(scheduleToday);
         scheduleStart.setHours(0, 0, 0, 0);
@@ -483,6 +482,7 @@ rranime.get('/anime/:animeid', checkAuthenticated, async (req, res) => {
         );
         let sequels = [];
         let prequels = [];
+        const credits = await getSavedAnimeCredits(animeDetails.mal_id);
         try {
             const relatedRelations = await fetchAnimeRelationsFromAniList(animeDetails.mal_id);
             if (relatedRelations.length) {
@@ -502,13 +502,16 @@ rranime.get('/anime/:animeid', checkAuthenticated, async (req, res) => {
                 prequels = resolvedRelations.filter(relation => relation.relationType === 'PREQUEL');
             }
         } catch (error) {
-            console.warn(`Could not load sequel relations for MAL ID ${animeDetails.mal_id}:`, error.message);
+            if (error.code === 'ANILIST_RATE_LIMIT') reportAniListRateLimit('anime relations');
+            else console.warn(`Could not load sequel relations for MAL ID ${animeDetails.mal_id}:`, error.message);
         }
         res.render('view', {
             anime: animeDetails,
             recommendations: recommendedAnime,
             sequels,
             prequels,
+            cast: credits.cast,
+            staff: credits.staff,
             inWatchlist: isSavedInWatchlist,
             watchedEpisodes: watchedEpisodeRows.map(row => Number(row.episode_number))
         });
@@ -1677,7 +1680,7 @@ rranime.get('/api/notifications/preview', checkAuthenticated, async (req, res) =
             SELECT id, notification_type, anime_id, episode_number, title, message, is_read, created_at, comment_id
             FROM (
                 SELECT id, 'episode' AS notification_type, anime_id, episode_number, title, message, is_read, created_at, NULL AS comment_id
-                FROM aninotify WHERE user_id = ?
+                FROM aninotify WHERE user_id = ? AND is_read = 0
                 UNION ALL
                 SELECT n.notification_id AS id, 'comment' AS notification_type, n.anime_id, n.episode_number,
                        'New reply to your comment' AS title,
@@ -1685,17 +1688,11 @@ rranime.get('/api/notifications/preview', checkAuthenticated, async (req, res) =
                        n.is_read, n.created_at, n.comment_id
                 FROM comment_notifications n
                 LEFT JOIN user_profiles p ON p.user_id = n.actor_user_id
-                WHERE n.recipient_user_id = ?
+                WHERE n.recipient_user_id = ? AND n.is_read = 0
             ) AS all_notifications
             ORDER BY created_at DESC
-            LIMIT 5
         `, [String(req.user.id), String(req.user.id)]);
-        const [[{ unreadCount }]] = await db.execute(`
-            SELECT
-                (SELECT COUNT(*) FROM aninotify WHERE user_id = ? AND is_read = 0) +
-                (SELECT COUNT(*) FROM comment_notifications WHERE recipient_user_id = ? AND is_read = 0) AS unreadCount
-        `, [String(req.user.id), String(req.user.id)]);
-        res.json({ notifications, unreadCount });
+        res.json({ notifications, unreadCount: notifications.length });
     } catch (err) {
         console.error('Error loading notification preview:', err);
         res.status(500).json({ error: 'Could not load notifications.' });
@@ -1932,7 +1929,213 @@ async function fetchAndSaveAiringMALAnime(isHourlyUpdate = false) {
     }
 }
 
+let animeCreditsTableReady = false;
+let anilistRequestQueue = Promise.resolve();
+let anilistLastRequestAt = 0;
+let animeCreditsSyncInFlight = null;
+let animeCreditsRetryAfter = 0;
+let anilistRateLimitNoticeAt = 0;
+const anilistEpisodeCache = new Map();
+const anilistRelationsCache = new Map();
+
+function waitForAniList(milliseconds) {
+    return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+async function requestAniListGraphql(query, variables) {
+    const request = anilistRequestQueue.then(async () => {
+        for (let attempt = 0; ; attempt += 1) {
+            const sinceLastRequest = Date.now() - anilistLastRequestAt;
+            if (sinceLastRequest < 3000) await waitForAniList(3000 - sinceLastRequest);
+            anilistLastRequestAt = Date.now();
+            try {
+                return await axios.post('https://graphql.anilist.co', { query, variables }, {
+                    timeout: 30000,
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' }
+                });
+            } catch (error) {
+                if (error.response?.status !== 429 || attempt >= 1) {
+                    if (error.response?.status === 429) error.code = 'ANILIST_RATE_LIMIT';
+                    throw error;
+                }
+                const retryHeader = error.response.headers?.['retry-after'];
+                const retrySeconds = Number(retryHeader);
+                const retryDate = retryHeader && Number.isNaN(retrySeconds) ? Date.parse(retryHeader) : NaN;
+                const retryDelay = Number.isFinite(retrySeconds)
+                    ? retrySeconds * 1000
+                    : (Number.isFinite(retryDate) ? retryDate - Date.now() : 60000);
+                await waitForAniList(Math.max(30000, retryDelay));
+            }
+        }
+    });
+    anilistRequestQueue = request.then(() => undefined, () => undefined);
+    return request;
+}
+
+function reportAniListRateLimit(context) {
+    if (Date.now() - anilistRateLimitNoticeAt < 60000) return;
+    anilistRateLimitNoticeAt = Date.now();
+    console.warn(`AniList is rate-limiting requests; ${context} will retry after the cooldown.`);
+}
+
+async function ensureAnimeCreditsTable() {
+    if (animeCreditsTableReady) return;
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS anime_credits (
+            mal_id INT NOT NULL PRIMARY KEY,
+            cast_json MEDIUMTEXT NOT NULL,
+            staff_json MEDIUMTEXT NOT NULL,
+            credits_complete TINYINT(1) NOT NULL DEFAULT 0,
+            synced_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP
+        )
+    `);
+    const [creditColumns] = await db.execute("SHOW COLUMNS FROM anime_credits LIKE 'credits_complete'");
+    if (!creditColumns.length) {
+        await db.query('ALTER TABLE anime_credits ADD COLUMN credits_complete TINYINT(1) NOT NULL DEFAULT 0');
+    }
+    animeCreditsTableReady = true;
+}
+
+async function getSavedAnimeCredits(malId) {
+    await ensureAnimeCreditsTable();
+    const [rows] = await db.execute(
+        'SELECT cast_json, staff_json FROM anime_credits WHERE mal_id = ?',
+        [malId]
+    );
+    if (!rows.length) return { cast: [], staff: [] };
+    try {
+        return {
+            cast: JSON.parse(rows[0].cast_json || '[]'),
+            staff: JSON.parse(rows[0].staff_json || '[]')
+        };
+    } catch (error) {
+        console.warn(`Saved AniList credits for MAL ID ${malId} could not be read:`, error.message);
+        return { cast: [], staff: [] };
+    }
+}
+
+async function syncAnimeCreditsFromAniList(batchSize = 20) {
+    if (Date.now() < animeCreditsRetryAfter) return 0;
+    if (animeCreditsSyncInFlight) return animeCreditsSyncInFlight;
+    const syncPromise = syncAnimeCreditsBatch(batchSize);
+    animeCreditsSyncInFlight = syncPromise;
+    try {
+        return await syncPromise;
+    } catch (error) {
+        if (error.code === 'ANILIST_RATE_LIMIT') {
+            animeCreditsRetryAfter = Date.now() + 5 * 60 * 1000;
+            reportAniListRateLimit('the credits sync');
+            return 0;
+        }
+        throw error;
+    } finally {
+        animeCreditsSyncInFlight = null;
+    }
+}
+
+async function syncAnimeCreditsBatch(batchSize) {
+    await ensureAnimeCreditsTable();
+    const safeBatchSize = Math.max(1, Math.min(50, Math.trunc(Number(batchSize)) || 20));
+    const [rows] = await db.execute(`
+        SELECT a.mal_id
+        FROM mal_anime a
+        LEFT JOIN anime_credits c ON c.mal_id = a.mal_id
+        WHERE c.mal_id IS NULL OR c.credits_complete = 0
+            OR c.synced_at < DATE_SUB(NOW(), INTERVAL 30 DAY)
+        ORDER BY c.synced_at ASC, a.mal_id ASC
+        LIMIT ${safeBatchSize}
+    `);
+    if (!rows.length) return 0;
+
+    const malIds = rows.map(row => Number(row.mal_id));
+    const query = `
+        query ($malIds: [Int], $page: Int) {
+            Page(perPage: 50) {
+                media(idMal_in: $malIds, type: ANIME) {
+                    idMal
+                    characters(perPage: 50, page: $page, sort: [ROLE, RELEVANCE]) {
+                        pageInfo { hasNextPage }
+                        edges {
+                            role
+                            node {
+                                name { full }
+                                image { large }
+                            }
+                            voiceActors(language: JAPANESE, sort: [RELEVANCE]) {
+                                name { full }
+                                image { large }
+                            }
+                        }
+                    }
+                    staff(perPage: 50, page: $page, sort: [RELEVANCE]) {
+                        pageInfo { hasNextPage }
+                        edges {
+                            role
+                            node {
+                                name { full }
+                                image { large }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    `;
+    const mediaByMalId = new Map();
+    let page = 1;
+    let hasMorePages = true;
+    while (hasMorePages) {
+        const response = await requestAniListGraphql(query, { malIds, page });
+        if (response.data?.errors?.length) {
+            throw new Error(response.data.errors.map(item => item.message).join('; '));
+        }
+        const mediaList = response.data?.data?.Page?.media || [];
+        hasMorePages = false;
+        for (const media of mediaList) {
+            const malId = Number(media.idMal);
+            if (!mediaByMalId.has(malId)) mediaByMalId.set(malId, { characterEdges: [], staffEdges: [] });
+            const saved = mediaByMalId.get(malId);
+            saved.characterEdges.push(...(media.characters?.edges || []));
+            saved.staffEdges.push(...(media.staff?.edges || []));
+            if (media.characters?.pageInfo?.hasNextPage || media.staff?.pageInfo?.hasNextPage) hasMorePages = true;
+        }
+        if (!mediaList.length) hasMorePages = false;
+        page += 1;
+    }
+    for (const malId of malIds) {
+        const media = mediaByMalId.get(malId);
+        const cast = (media?.characterEdges || []).map(edge => ({
+            name: edge.node?.name?.full || 'Unknown character',
+            image: edge.node?.image?.large || '',
+            role: edge.role || 'Character',
+            voiceActors: (edge.voiceActors || []).map(actor => ({
+                name: actor.name?.full || 'Unknown voice actor',
+                image: actor.image?.large || ''
+            }))
+        }));
+        const staff = (media?.staffEdges || []).map(edge => ({
+            name: edge.node?.name?.full || 'Unknown staff member',
+            image: edge.node?.image?.large || '',
+            role: edge.role || 'Staff'
+        }));
+        await db.execute(`
+            INSERT INTO anime_credits (mal_id, cast_json, staff_json, credits_complete)
+            VALUES (?, ?, ?, 1)
+            ON DUPLICATE KEY UPDATE
+                cast_json = VALUES(cast_json),
+                staff_json = VALUES(staff_json),
+                credits_complete = 1,
+                synced_at = CURRENT_TIMESTAMP
+        `, [malId, JSON.stringify(cast), JSON.stringify(staff)]);
+    }
+    return malIds.length;
+}
+
 async function fetchEpisodesFromAniList(malId) {
+    const cacheKey = Number.parseInt(malId, 10);
+    const cached = anilistEpisodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
     const query = `
         query ($idMal: Int) {
             Media (idMal: $idMal, type: ANIME) {
@@ -1949,22 +2152,14 @@ async function fetchEpisodesFromAniList(malId) {
     `;
     const variables = { idMal: parseInt(malId) };
     try {
-        const response = await axios.post('https://graphql.anilist.co', {
-            query: query,
-            variables: variables
-        }, {
-            headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-            }
-        });
+        const response = await requestAniListGraphql(query, variables);
         const media = response.data?.data?.Media;
         if (!media) return null;
         let totalEpisodes = media.episodes;
         if (media.status === 'RELEASING' && media.nextAiringEpisode) {
             totalEpisodes = media.nextAiringEpisode.episode - 1;
         }
-        return {
+        const result = {
             anilistId: media.id,
             status: media.status,
             episodes: totalEpisodes || 0,
@@ -1974,9 +2169,13 @@ async function fetchEpisodesFromAniList(malId) {
                 ? (media.nextAiringEpisode ? Math.max(0, media.nextAiringEpisode.episode - 1) : null)
                 : (media.status === 'FINISHED' ? (media.episodes || 0) : null)
         };
+        anilistEpisodeCache.set(cacheKey, { value: result, expiresAt: Date.now() + 5 * 60 * 1000 });
+        return result;
     } catch (error) {
         if (error.response && error.response.status === 404) {
             console.warn(`MAL ID ${malId} does not exist on AniList's schema framework.`);
+        } else if (error.code === 'ANILIST_RATE_LIMIT') {
+            reportAniListRateLimit('episode details');
         } else {
             console.error("Anilist Graphql Communication Failure:", error.message);
         }
@@ -1985,6 +2184,9 @@ async function fetchEpisodesFromAniList(malId) {
 }
 
 async function fetchAnimeRelationsFromAniList(malId) {
+    const cacheKey = Number.parseInt(malId, 10);
+    const cached = anilistRelationsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
     const query = `
         query ($idMal: Int) {
             Media(idMal: $idMal, type: ANIME) {
@@ -2004,14 +2206,9 @@ async function fetchAnimeRelationsFromAniList(malId) {
             }
         }
     `;
-    const response = await axios.post('https://graphql.anilist.co', {
-        query,
-        variables: { idMal: Number.parseInt(malId, 10) }
-    }, {
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }
-    });
+    const response = await requestAniListGraphql(query, { idMal: Number.parseInt(malId, 10) });
     const edges = response.data?.data?.Media?.relations?.edges || [];
-    return edges
+    const relations = edges
         .filter(edge => ['PREQUEL', 'SEQUEL'].includes(edge.relationType)
             && edge.node?.type === 'ANIME' && Number(edge.node.idMal) > 0)
         .map(({ relationType, node }) => ({
@@ -2025,6 +2222,8 @@ async function fetchAnimeRelationsFromAniList(malId) {
             image_url: node.coverImage?.large || null,
             episodes: node.episodes || null
         }));
+    anilistRelationsCache.set(cacheKey, { value: relations, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+    return relations;
 }
 
 async function checkWatchlistEpisodeReleases() {
@@ -2217,16 +2416,22 @@ async function getAiringSchedule(type) {
     if (cached && Date.now() - cached.cachedAt < AIRING_SCHEDULE_CACHE_TTL_MS) {
         return cached.animeList;
     }
-    const response = await fetch(`https://raw.githubusercontent.com/RockinChaos/AniSchedule/refs/heads/master/raw/${encodeURIComponent(type)}-schedule.json`);
-    if (!response.ok) {
-        throw new Error(`Failed to fetch ${type} schedule: ${response.status}`);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+        const response = await fetch(`https://raw.githubusercontent.com/RockinChaos/AniSchedule/refs/heads/master/raw/${encodeURIComponent(type)}-schedule.json`, { signal: controller.signal });
+        if (!response.ok) {
+            throw new Error(`Failed to fetch ${type} schedule: ${response.status}`);
+        }
+        const animeList = await response.json();
+        if (!Array.isArray(animeList)) {
+            throw new Error(`Invalid ${type} schedule response.`);
+        }
+        airingScheduleCache.set(type, { animeList, cachedAt: Date.now() });
+        return animeList;
+    } finally {
+        clearTimeout(timeout);
     }
-    const animeList = await response.json();
-    if (!Array.isArray(animeList)) {
-        throw new Error(`Invalid ${type} schedule response.`);
-    }
-    airingScheduleCache.set(type, { animeList, cachedAt: Date.now() });
-    return animeList;
 }
 
 async function refreshAiringSchedule(type) {
@@ -2402,6 +2607,18 @@ try {
     cron.schedule('30 * * * *', async () => {
         await fetchAndSaveAiringMALAnime(true);
         await checkWatchlistEpisodeReleases();
+    }, {
+        scheduled: true,
+        timezone: "America/Chicago"
+    });
+    // Run Functions Every 5 Minutes
+    cron.schedule('*/5 * * * *', async () => {
+        try {
+            const synced = await syncAnimeCreditsFromAniList(5);
+            if (synced) console.log(`Synced AniList credits for ${synced} anime.`);
+        } catch (error) {
+            console.error('AniList credit sync failed:', error.message);
+        }
     }, {
         scheduled: true,
         timezone: "America/Chicago"
