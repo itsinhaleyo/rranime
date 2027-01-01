@@ -1,4 +1,5 @@
 require('dotenv').config();
+const { REACTION_OPTIONS, ensureEpisodeReactionsTable, getEpisodeReactions } = require('./episode-reactions');
 const path = require('path'), crypto = require('crypto'), express = require('express'), session = require('express-session'), MySQLStore = require('express-mysql-session')(session), axios = require('axios'), passport = require('passport'), nodemailer = require('nodemailer'), vhost = require('vhost'), cron = require('node-cron');
 
 let db;
@@ -153,6 +154,8 @@ const AIRING_SCHEDULE_CACHE_TTL_MS = 5 * 60 * 1000;
 const upcomingAnimeCache = new Map();
 const UPCOMING_ANIME_CACHE_TTL_MS = 30 * 60 * 1000;
 const watchRoomClients = new Map();
+const anilistEpisodeCache = new Map();
+const anilistRelationsCache = new Map();
 
 function sendWatchRoomEvent(roomId, eventName, payload) {
     const clients = watchRoomClients.get(roomId);
@@ -665,6 +668,7 @@ rranime.get('/anime/:animeid/:episode', checkAuthenticated, async (req, res) => 
                 };
             }
         }
+        const episodeReactions = await getEpisodeReactions(db, malId, currentEp, req.user.id);
         res.render('watch', {
             anime: animeDetails,
             currentEpisode: currentEp,
@@ -678,12 +682,38 @@ rranime.get('/anime/:animeid/:episode', checkAuthenticated, async (req, res) => 
             anilistId,
             comments: topLevelComments,
             commentCount: commentRows.length,
+            episodeReactions,
             currentUserId: String(req.user.id),
             currentProfile: currentProfileRows[0] || { display_name: '', avatar_url: '' }
         });
     } catch (err) {
         console.error(err);
         res.status(500).send("Error compiling video theater streaming canvas: " + err.message);
+    }
+});
+
+rranime.post('/api/episodes/:animeid/:episode/reaction', checkAuthenticated, async (req, res) => {
+    const animeId = Number(req.params.animeid);
+    const episode = Number(req.params.episode);
+    const reaction = req.body.reaction;
+    if (!Number.isSafeInteger(animeId) || animeId < 1 || !Number.isSafeInteger(episode) || episode < 1 ||
+        !REACTION_OPTIONS.some(option => option.id === reaction)) {
+        return res.status(400).json({ error: 'Invalid episode or reaction.' });
+    }
+    try {
+        const [anime] = await db.execute('SELECT mal_id FROM mal_anime WHERE mal_id = ?', [animeId]);
+        if (!anime.length) return res.status(404).json({ error: 'Anime not found.' });
+        await ensureEpisodeReactionsTable(db);
+        await db.execute(`INSERT INTO episode_reactions (user_id, anime_id, episode_number, reaction)
+            VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE reaction = VALUES(reaction)`,
+        [String(req.user.id), animeId, episode, reaction]);
+        if (req.is('application/json')) {
+            return res.json(await getEpisodeReactions(db, animeId, episode, req.user.id));
+        }
+        return res.redirect(`/anime/${animeId}/${episode}#episode-reactions`);
+    } catch (error) {
+        console.error('Episode reaction failed:', error.message);
+        return res.status(500).json({ error: 'Could not save your reaction.' });
     }
 });
 
@@ -1724,6 +1754,13 @@ rranime.get('/*any', (req, res) => { res.redirect('/'); });
 mainweb.use(vhost(`rranime.online`, rranime));
 mainweb.listen(port, () => { console.log(`RRAnime running on PORT:${port}/`); });
 
+let anilistRequestQueue = Promise.resolve();
+let anilistLastRequestAt = 0;
+let animeCreditsSyncInFlight = null;
+let animeCreditsRetryAfter = 0;
+let anilistRateLimitNoticeAt = 0;
+let userXpReadyPromise;
+
 async function fetchAndSaveAllMALAnime() {
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     try {
@@ -1929,15 +1966,6 @@ async function fetchAndSaveAiringMALAnime(isHourlyUpdate = false) {
     }
 }
 
-let animeCreditsTableReady = false;
-let anilistRequestQueue = Promise.resolve();
-let anilistLastRequestAt = 0;
-let animeCreditsSyncInFlight = null;
-let animeCreditsRetryAfter = 0;
-let anilistRateLimitNoticeAt = 0;
-const anilistEpisodeCache = new Map();
-const anilistRelationsCache = new Map();
-
 function waitForAniList(milliseconds) {
     return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
@@ -1978,27 +2006,7 @@ function reportAniListRateLimit(context) {
     console.warn(`AniList is rate-limiting requests; ${context} will retry after the cooldown.`);
 }
 
-async function ensureAnimeCreditsTable() {
-    if (animeCreditsTableReady) return;
-    await db.query(`
-        CREATE TABLE IF NOT EXISTS anime_credits (
-            mal_id INT NOT NULL PRIMARY KEY,
-            cast_json MEDIUMTEXT NOT NULL,
-            staff_json MEDIUMTEXT NOT NULL,
-            credits_complete TINYINT(1) NOT NULL DEFAULT 0,
-            synced_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                ON UPDATE CURRENT_TIMESTAMP
-        )
-    `);
-    const [creditColumns] = await db.execute("SHOW COLUMNS FROM anime_credits LIKE 'credits_complete'");
-    if (!creditColumns.length) {
-        await db.query('ALTER TABLE anime_credits ADD COLUMN credits_complete TINYINT(1) NOT NULL DEFAULT 0');
-    }
-    animeCreditsTableReady = true;
-}
-
 async function getSavedAnimeCredits(malId) {
-    await ensureAnimeCreditsTable();
     const [rows] = await db.execute(
         'SELECT cast_json, staff_json FROM anime_credits WHERE mal_id = ?',
         [malId]
@@ -2035,7 +2043,6 @@ async function syncAnimeCreditsFromAniList(batchSize = 20) {
 }
 
 async function syncAnimeCreditsBatch(batchSize) {
-    await ensureAnimeCreditsTable();
     const safeBatchSize = Math.max(1, Math.min(50, Math.trunc(Number(batchSize)) || 20));
     const [rows] = await db.execute(`
         SELECT a.mal_id
@@ -2047,7 +2054,6 @@ async function syncAnimeCreditsBatch(batchSize) {
         LIMIT ${safeBatchSize}
     `);
     if (!rows.length) return 0;
-
     const malIds = rows.map(row => Number(row.mal_id));
     const query = `
         query ($malIds: [Int], $page: Int) {
@@ -2490,7 +2496,6 @@ async function refreshAllAiringSchedules() {
     });
 }
 
-let userXpReadyPromise;
 async function ensureUserXpReady() {
     if (!userXpReadyPromise) {
         userXpReadyPromise = (async () => {
@@ -2592,7 +2597,6 @@ async function getDatabaseSize(dbName) {
         console.log("Error executing query: " + err.message);
     }
 }
-
 
 try {
     // Run Functions Every Day at Midnight

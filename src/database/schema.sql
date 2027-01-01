@@ -53,6 +53,16 @@ CREATE TABLE user_profiles (
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
 
+CREATE TABLE episode_reactions (
+    user_id VARCHAR(100) NOT NULL,
+    anime_id INT NOT NULL,
+    episode_number INT NOT NULL,
+    reaction VARCHAR(20) NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, anime_id, episode_number),
+    INDEX idx_episode_reactions (anime_id, episode_number, reaction)
+);
+
 CREATE TABLE episode_comments (
     comment_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     user_id VARCHAR(100) NOT NULL,

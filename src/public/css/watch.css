@@ -430,6 +430,38 @@ img {
     padding: 1.5rem;
 }
 
+.episode-reactions {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 1rem;
+    padding: 1.5rem;
+    margin-bottom: 1.15rem;
+    color: var(--text-main);
+}
+.episode-reactions h2 { font-size: 1.15rem; margin: 0; }
+.episode-reactions p { color: var(--text-muted); font-size: .82rem; margin: .35rem 0 .8rem; }
+.episode-reaction-options { display: flex; flex-wrap: wrap; gap: .5rem; }
+.episode-reaction-button {
+    display: inline-flex;
+    align-items: center;
+    gap: .4rem;
+    padding: .3rem .65rem;
+    border: 1px solid var(--border-color);
+    border-radius: 2rem;
+    background: var(--bg-card);
+    color: var(--text-main);
+    font: inherit;
+    font-size: .8rem;
+    cursor: pointer;
+}
+.episode-reaction-button img { width: 30px; height: 30px; object-fit: contain; }
+.episode-reaction-button.is-selected { border-color: var(--accent); }
+.episode-reaction-count { color: var(--text-muted); }
+body.theater-mode-dimmed .episode-reactions { opacity: .15; pointer-events: none; }
+@media (max-width: 600px) {
+    .episode-reactions { padding: 1rem; }
+}
+
 .comment-input-box { display: flex; gap: 1.25rem; margin: 1.5rem 0; }
 .user-avatar-placeholder, .comment-avatar {
     width: 40px;

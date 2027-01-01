@@ -168,6 +168,21 @@
                     <% } %>
                 </div>
             </section>
+            <section class="episode-reactions" id="episode-reactions" aria-labelledby="episode-reactions-title">
+                <h2 id="episode-reactions-title"><i class="fas fa-star text-primary" aria-hidden="true"></i> Episode rating</h2>
+                <p>Choose a reaction to episode <%= currentEpisode %>.</p>
+                <div class="episode-reaction-options">
+                    <% for (const option of episodeReactions.options) { %>
+                        <form method="POST" action="/api/episodes/<%= anime.mal_id %>/<%= currentEpisode %>/reaction">
+                            <input type="hidden" name="reaction" value="<%= option.id %>">
+                            <button type="submit" class="episode-reaction-button <%= episodeReactions.selected === option.id ? 'is-selected' : '' %>" aria-pressed="<%= episodeReactions.selected === option.id %>">
+                                <img src="<%= option.image %>" alt="" width="30" height="30">
+                                <span><%= option.label %></span><span class="episode-reaction-count"><%= episodeReactions.counts[option.id] %></span>
+                            </button>
+                        </form>
+                    <% } %>
+                </div>
+            </section>
             <section class="comments-block-wrapper" id="comments">
                 <div class="comments-heading">
                     <div>
